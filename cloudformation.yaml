@@ -1,0 +1,294 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Sales Analytics Core Stack: S3 (raw + athena), Glue Database + Crawler, Athena WorkGroup.
+  Scans JSON in S3 and catalogs it for Athena; ready for QuickSight connection.
+
+Parameters:
+  RawBucketName:
+    Type: String
+    Description: S3 bucket name for RAW sales JSON (e.g., sales-raw-yourname)
+  QueryResultsBucketName:
+    Type: String
+    Description: S3 bucket name for Athena query results (e.g., sales-athena-results-yourname)
+  RawDataPrefix:
+    Type: String
+    Default: sales/
+    Description: Prefix in RAW bucket containing JSON files (e.g., sales/)
+  GlueDatabaseName:
+    Type: String
+    Default: sales_db
+    Description: Glue database to create
+  CrawlerName:
+    Type: String
+    Default: salesdata
+    Description: Glue crawler name
+  AthenaWorkGroupName:
+    Type: String
+    Default: sales_wg
+    Description: Athena workgroup name for this project
+  CreateSampleNamedQuery:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: Create an example Athena named query
+
+Resources:
+  # -----------------------------
+  # S3 Buckets
+  # -----------------------------
+  RawDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref RawBucketName
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+
+  AthenaResultsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref QueryResultsBucketName
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+
+  AthenaResultsPrefix:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref QueryResultsBucketName
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowAthenaPutObjects
+            Effect: Allow
+            Principal:
+              Service: athena.amazonaws.com
+            Action:
+              - s3:PutObject
+              - s3:AbortMultipartUpload
+            Resource:
+              - !Sub arn:aws:s3:::${QueryResultsBucketName}/*
+          - Sid: AllowListBucketForAthena
+            Effect: Allow
+            Principal:
+              Service: athena.amazonaws.com
+            Action:
+              - s3:ListBucket
+            Resource:
+              - !Sub arn:aws:s3:::${QueryResultsBucketName}
+
+  # -----------------------------
+  # Glue: Database + Crawler Role + Crawler
+  # -----------------------------
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref GlueDatabaseName
+        Description: Sales analytics database (discovered from S3 JSON)
+
+  GlueCrawlerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub GlueCrawlerRole-${CrawlerName}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: GlueCrawlerS3Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadRawBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::${RawBucketName}
+                  - !Sub arn:aws:s3:::${RawBucketName}/*
+              - Sid: GlueCatalogAccess
+                Effect: Allow
+                Action:
+                  - glue:CreateTable
+                  - glue:UpdateTable
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:CreatePartition
+                  - glue:BatchCreatePartition
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                Resource: "*"
+
+  GlueCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Ref CrawlerName
+      Role: !GetAtt GlueCrawlerRole.Arn
+      DatabaseName: !Ref GlueDatabaseName
+      Targets:
+        S3Targets:
+          - Path: !Sub s3://${RawBucketName}/${RawDataPrefix}
+      SchemaChangePolicy:
+        DeleteBehavior: DEPRECATE_IN_DATABASE
+        UpdateBehavior: UPDATE_IN_DATABASE
+      RecrawlPolicy:
+        RecrawlBehavior: CRAWL_NEW_FOLDERS_ONLY
+      TablePrefix: ""
+      Configuration: |
+        {
+          "Version": 1.0,
+          "Grouping": { "TableLevelConfiguration": 3 },
+          "CrawlerOutput": { "Partitions": { "AddOrUpdateBehavior": "InheritFromTable" } }
+        }
+      Description: Crawl raw sales JSON and update Glue Data Catalog
+
+  # -----------------------------
+  # Athena: WorkGroup + (optional) Named Query
+  # -----------------------------
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Ref AthenaWorkGroupName
+      Description: Sales analytics workgroup
+      RecursiveDeleteOption: true
+      State: ENABLED
+      WorkGroupConfiguration:
+        ResultConfiguration:
+          OutputLocation: !Sub s3://${QueryResultsBucketName}/athena/
+
+  AthenaNamedQuery:
+    Condition: CreateNamedQueryCond
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Database: !Ref GlueDatabaseName
+      Description: Example CTAS to create a flattened external table (adjust columns to your JSON)
+      Name: sales_flat_ctas
+      QueryString: !Sub |
+        -- Example: create a flattened view/table over JSON discovered by the crawler.
+        -- Adjust 'source_table' to the table the crawler created, and map JSON paths accordingly.
+        CREATE OR REPLACE VIEW sales_flat AS
+        SELECT
+          -- Map your fields below after inspecting the crawler-created table schema
+          CAST(json_extract_scalar(col, '$.product') AS VARCHAR)   AS product,
+          CAST(json_extract_scalar(col, '$.quantity') AS BIGINT)   AS quantity,
+          CAST(json_extract_scalar(col, '$.price') AS DOUBLE)      AS price,
+          CAST(json_extract_scalar(col, '$.timestamp') AS VARCHAR) AS ts,
+          TRY(CAST(json_extract_scalar(col, '$.sale_id') AS VARCHAR)) AS sale_id
+        FROM ${GlueDatabaseName}.source_table; -- TODO: replace 'source_table' with your crawler table
+      WorkGroup: !Ref AthenaWorkGroupName
+
+Conditions:
+  CreateNamedQueryCond: !Equals [!Ref CreateSampleNamedQuery, "true"]
+
+# -----------------------------
+# (Optional) DynamoDB table if you wish to create it via CFN
+# Uncomment if needed and align key schema with your app
+# -----------------------------
+#  SalesDataTable:
+#    Type: AWS::DynamoDB::Table
+#    Properties:
+#      TableName: SalesData
+#      BillingMode: PAYPERREQUEST
+#      AttributeDefinitions:
+#        - AttributeName: sale_id
+#          AttributeType: S
+#      KeySchema:
+#        - AttributeName: sale_id
+#          KeyType: HASH
+
+# -----------------------------
+# (Optional) QuickSight (advanced; requires existing QuickSight account/namespace and permissions)
+# Uncomment and fill in placeholders if you want CFN-managed QS DataSource/DataSet
+# -----------------------------
+#  QuickSightAthenaDataSource:
+#    Type: AWS::QuickSight::DataSource
+#    Properties:
+#      AwsAccountId: !Ref AWS::AccountId
+#      DataSourceId: qs-athena-ds
+#      Name: qs-athena-ds
+#      Type: ATHENA
+#      DataSourceParameters:
+#        AthenaParameters:
+#          WorkGroup: !Ref AthenaWorkGroupName
+#      Permissions:
+#        - Principal: arn:aws:quicksight:REGION:ACCOUNT:user/default/USERNAME  # TODO
+#          Actions:
+#            - "quicksight:DescribeDataSource"
+#            - "quicksight:DescribeDataSourcePermissions"
+#            - "quicksight:PassDataSource"
+#            - "quicksight:UpdateDataSourcePermissions"
+#            - "quicksight:DeleteDataSource"
+#            - "quicksight:UpdateDataSource"
+#      SslProperties:
+#        DisableSsl: false
+
+#  QuickSightDataSet:
+#    Type: AWS::QuickSight::DataSet
+#    Properties:
+#      AwsAccountId: !Ref AWS::AccountId
+#      DataSetId: qs-sales-ds
+#      Name: qs-sales-ds
+#      ImportMode: DIRECT_QUERY
+#      PhysicalTableMaps:
+#        sales_table_map:
+#          RelationalTable:
+#            DataSourceArn: !GetAtt QuickSightAthenaDataSource.Arn
+#            Catalog: AwsDataCatalog
+#            Schema: !Ref GlueDatabaseName
+#            Name: sales_flat   # The view/table created via Athena
+#            InputColumns:
+#              - Name: product
+#                Type: STRING
+#              - Name: quantity
+#                Type: INTEGER
+#              - Name: price
+#                Type: DECIMAL
+#              - Name: ts
+#                Type: STRING
+#              - Name: sale_id
+#                Type: STRING
+
+Outputs:
+  RawBucket:
+    Description: Raw S3 bucket for sales JSON
+    Value: !Ref RawBucketName
+  RawPrefixHint:
+    Description: Upload JSON under this prefix
+    Value: !Ref RawDataPrefix
+  GlueDBOut:
+    Description: Glue Database Name
+    Value: !Ref GlueDatabaseName
+  AthenaWorkGroupOut:
+    Description: Athena WorkGroup
+    Value: !Ref AthenaWorkGroupName
+  AthenaResultsBucketOut:
+    Description: S3 bucket for Athena query results
+    Value: !Ref QueryResultsBucketName
